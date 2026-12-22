@@ -5,7 +5,7 @@
 //! Sessions are cached per server command so the same server process is reused
 //! across tool calls within a shio session.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -41,11 +41,25 @@ impl std::str::FromStr for LspOperation {
 // ── Session ───────────────────────────────────────────────────────────────────
 
 struct LspSession {
-    _child: Child,
+    child: Child,
     stdin: BufWriter<ChildStdin>,
     next_id: i64,
     rx: mpsc::Receiver<Value>,
-    opened_files: HashSet<String>,
+    /// Files opened in the server → (version, content last sent).
+    opened_files: HashMap<String, (i64, String)>,
+}
+
+impl LspSession {
+    fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+}
+
+impl Drop for LspSession {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 fn sessions() -> &'static Mutex<HashMap<String, LspSession>> {
@@ -95,6 +109,10 @@ pub fn query(
 
     let mut map = sessions().lock().unwrap_or_else(|e| e.into_inner());
 
+    // Drop a session whose server has died so that a new one is started.
+    if map.get_mut(&server_cmd).is_some_and(|s| !s.is_alive()) {
+        map.remove(&server_cmd);
+    }
     if !map.contains_key(&server_cmd) {
         match start_session(&server_cmd, &abs_file) {
             Ok(s) => {
@@ -104,22 +122,14 @@ pub fn query(
         }
     }
 
-    // Ensure the file is open in this session.
+    // Make sure the server sees the file as it is on disk now.
     let sess = map.get_mut(&server_cmd).expect("inserted above");
-
-    let content_for_open = if !sess.opened_files.contains(&abs_file) {
-        match std::fs::read_to_string(&abs_file) {
-            Ok(c) => Some(c),
-            Err(e) => return format!("Error reading '{abs_file}': {e}"),
-        }
-    } else {
-        None
+    let content = match std::fs::read_to_string(&abs_file) {
+        Ok(c) => c,
+        Err(e) => return format!("Error reading '{abs_file}': {e}"),
     };
-
-    if let Some(content) = content_for_open
-        && let Err(e) = did_open(sess, &abs_file, &content)
-    {
-        return format!("LSP didOpen failed: {e}");
+    if let Err(e) = sync_file(sess, &abs_file, content) {
+        return format!("LSP file sync failed: {e}");
     }
 
     // Convert from 1-indexed (user-facing) to 0-indexed (LSP protocol).
@@ -339,11 +349,11 @@ fn start_session(server_cmd: &str, root_file: &str) -> Result<LspSession, String
     });
 
     let mut sess = LspSession {
-        _child: child,
+        child,
         stdin: BufWriter::new(stdin),
         next_id: 1,
         rx,
-        opened_files: HashSet::new(),
+        opened_files: HashMap::new(),
     };
 
     // initialize request.
@@ -387,28 +397,50 @@ fn start_session(server_cmd: &str, root_file: &str) -> Result<LspSession, String
     Ok(sess)
 }
 
-fn did_open(sess: &mut LspSession, abs_file: &str, content: &str) -> Result<(), String> {
-    let ext = Path::new(abs_file)
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("");
-    send_message(
-        &mut sess.stdin,
-        &json!({
-            "jsonrpc": "2.0",
-            "method": "textDocument/didOpen",
-            "params": {
-                "textDocument": {
-                    "uri": file_uri(abs_file),
-                    "languageId": lang_from_ext(ext),
-                    "version": 1,
-                    "text": content
+/// Send `didOpen` for a new file, or `didChange` if its content differs from
+/// what the server was last told.
+fn sync_file(sess: &mut LspSession, abs_file: &str, content: String) -> Result<(), String> {
+    let uri = file_uri(abs_file);
+    let (version, msg) = match sess.opened_files.get(abs_file) {
+        Some((_, sent)) if *sent == content => return Ok(()),
+        Some((version, _)) => {
+            let version = version + 1;
+            let msg = json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didChange",
+                "params": {
+                    "textDocument": { "uri": uri, "version": version },
+                    // No range: replaces the whole document.
+                    "contentChanges": [{ "text": content }]
                 }
-            }
-        }),
-    )
-    .map_err(|e| format!("didOpen send failed: {e}"))?;
-    sess.opened_files.insert(abs_file.to_string());
+            });
+            (version, msg)
+        }
+        None => {
+            let ext = Path::new(abs_file)
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("");
+            let msg = json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {
+                    "textDocument": {
+                        "uri": uri,
+                        "languageId": lang_from_ext(ext),
+                        "version": 1,
+                        "text": content
+                    }
+                }
+            });
+            (1, msg)
+        }
+    };
+    // Queued diagnostics describe the previous content.
+    while sess.rx.try_recv().is_ok() {}
+    send_message(&mut sess.stdin, &msg)?;
+    sess.opened_files
+        .insert(abs_file.to_string(), (version, content));
     Ok(())
 }
 
@@ -466,7 +498,10 @@ fn wait_for_id(sess: &mut LspSession, id: i64, timeout: Duration) -> Result<Valu
             .recv_timeout(remaining.min(Duration::from_millis(200)))
         {
             Ok(msg) => {
-                if msg.get("id").and_then(|v| v.as_i64()) == Some(id) {
+                // Server-initiated requests carry their own IDs, which may
+                // collide with ours; only messages without a method are replies.
+                if msg.get("method").is_none() && msg.get("id").and_then(|v| v.as_i64()) == Some(id)
+                {
                     if let Some(err) = msg.get("error") {
                         return Err(format!("LSP error: {err}"));
                     }
@@ -1277,5 +1312,66 @@ mod tests {
         let mut reader = std::io::BufReader::new(raw.as_bytes());
         let err = read_lsp_message(&mut reader).unwrap_err();
         assert_eq!(err, "EOF");
+    }
+
+    // ── session behaviour (using `cat` as an echo server) ─────────────────────
+
+    fn echo_session() -> LspSession {
+        let mut child = Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdin = BufWriter::new(child.stdin.take().unwrap());
+        let mut reader = BufReader::new(child.stdout.take().unwrap());
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            while let Ok(msg) = read_lsp_message(&mut reader) {
+                if tx.send(msg).is_err() {
+                    break;
+                }
+            }
+        });
+        LspSession {
+            child,
+            stdin,
+            next_id: 1,
+            rx,
+            opened_files: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn sync_file_opens_once_then_sends_changes() {
+        const WAIT: Duration = Duration::from_secs(5);
+        let mut s = echo_session();
+        sync_file(&mut s, "/a.rs", "one".into()).unwrap();
+        let open = s.rx.recv_timeout(WAIT).unwrap();
+        assert_eq!(open["method"], "textDocument/didOpen");
+
+        sync_file(&mut s, "/a.rs", "one".into()).unwrap(); // unchanged: silent
+        sync_file(&mut s, "/a.rs", "two".into()).unwrap();
+        let change = s.rx.recv_timeout(WAIT).unwrap();
+        assert_eq!(change["method"], "textDocument/didChange");
+        assert_eq!(change["params"]["textDocument"]["version"], 2);
+        assert_eq!(change["params"]["contentChanges"][0]["text"], "two");
+    }
+
+    #[test]
+    fn wait_for_id_ignores_server_requests_with_same_id() {
+        let mut s = echo_session();
+        send_message(&mut s.stdin, &json!({"id": 1, "method": "workspace/x"})).unwrap();
+        send_message(&mut s.stdin, &json!({"id": 1, "result": "ours"})).unwrap();
+        let msg = wait_for_id(&mut s, 1, Duration::from_secs(5)).unwrap();
+        assert_eq!(msg["result"], "ours");
+    }
+
+    #[test]
+    fn is_alive_detects_dead_server() {
+        let mut s = echo_session();
+        assert!(s.is_alive());
+        s.child.kill().unwrap();
+        s.child.wait().unwrap();
+        assert!(!s.is_alive());
     }
 }
