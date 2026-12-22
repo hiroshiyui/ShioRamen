@@ -54,13 +54,24 @@ def shio_hash_to_json(val)
   when Array
     "[#{val.map { |v| shio_hash_to_json(v) }.join(",")}]"
   when String
-    "\"#{val.gsub("\\", "\\\\\\\\").gsub("\"", "\\\"")}\""
+    out = "\""
+    val.each_char do |c|
+      if c == "\"" || c == "\\"
+        out << "\\" << c
+      elsif c.bytesize == 1 && c.getbyte(0) < 32
+        hex = c.getbyte(0).to_s(16)
+        out << "\\u" << ("0" * (4 - hex.length)) << hex
+      else
+        out << c
+      end
+    end
+    out << "\""
   when Integer, Float
     val.to_s
   when TrueClass then "true"
   when FalseClass then "false"
   when NilClass then "null"
   else
-    "\"#{val.to_s}\""
+    shio_hash_to_json(val.to_s)
   end
 end

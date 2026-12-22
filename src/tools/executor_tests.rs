@@ -166,3 +166,43 @@ fn tool_defs_match_basic_builtin_handlers() {
         );
     }
 }
+
+fn call(name: &str, args: serde_json::Value) -> ToolCallItem {
+    ToolCallItem {
+        id: "x".into(),
+        kind: "function".into(),
+        function: ToolCallFunction {
+            name: name.into(),
+            arguments: args.to_string(),
+        },
+    }
+}
+
+#[test]
+fn resolve_call_canonicalises_name_and_nested_args() {
+    let ex = executor(false, false);
+    let want = serde_json::json!({ "command": "ls" });
+    for c in [
+        call("bash", serde_json::json!({ "command": "ls" })),
+        call("bash", serde_json::json!({ "bash": { "command": "ls" } })),
+        call(
+            "run_shell",
+            serde_json::json!({ "run_shell": { "run_shell": { "command": "ls" } } }),
+        ),
+    ] {
+        let r = ex.resolve_call(&c);
+        assert_eq!(r.function.name, "run_shell");
+        let args: serde_json::Value = serde_json::from_str(&r.function.arguments).unwrap();
+        assert_eq!(args, want);
+    }
+}
+
+#[test]
+fn resolve_call_leaves_known_tools_and_bad_json_alone() {
+    let ex = executor(false, false);
+    let known = call("read_file", serde_json::json!({ "path": "a" }));
+    assert_eq!(ex.resolve_call(&known).function.name, "read_file");
+    let mut bad = known;
+    bad.function.arguments = "{oops".into();
+    assert_eq!(ex.resolve_call(&bad).function.arguments, "{oops");
+}

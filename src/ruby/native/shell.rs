@@ -69,6 +69,9 @@ fn spawn_shell(cmd: &str) -> std::io::Result<std::process::Child> {
     let mut command = std::process::Command::new("sh");
     command
         .args(["-c", cmd])
+        // Never share the terminal: a command reading stdin would swallow the
+        // user's keystrokes from the TUI.
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     #[cfg(unix)]
@@ -132,6 +135,12 @@ pub unsafe extern "C" fn shio_native_run_shell(
 mod tests {
     use super::run_shell_command;
     use std::fs;
+
+    #[test]
+    fn run_shell_stdin_is_empty() {
+        let out = run_shell_command("cat; echo done", std::time::Duration::from_secs(5));
+        assert_eq!(out, "done\n");
+    }
 
     #[cfg(unix)]
     #[test]

@@ -137,3 +137,19 @@ fn insert_after_line_preserves_pipe_table_content() {
         "line1\n  3 | value\nline2\n"
     );
 }
+
+#[test]
+fn insert_after_line_leaves_files_with_nul_bytes_untouched() {
+    let file = temp_file("a\0b\nsecond\n");
+    let ex = executor(false, false);
+    let out = call_tool(
+        &ex,
+        "insert_after_line",
+        serde_json::json!({ "path": path_str(file.path()), "line": 1, "content": "new" }),
+    );
+    assert!(out.contains("NUL"), "{out}");
+    assert_eq!(
+        std::fs::read_to_string(file.path()).unwrap(),
+        "a\0b\nsecond\n"
+    );
+}

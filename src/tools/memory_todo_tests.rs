@@ -89,3 +89,17 @@ fn write_todos_requires_todos() {
     let result = call_tool(&ex, "write_todos", serde_json::json!({}));
     assert!(result.starts_with("Error"), "{result}");
 }
+
+#[test]
+fn save_memory_does_not_overwrite_unreadable_file() {
+    let (_dir, path) = temp_path("blob.bin");
+    fs::write(&path, [0xff, 0xfe, 1, 2]).unwrap();
+    let ex = executor(false, false);
+    let out = call_tool(
+        &ex,
+        "save_memory",
+        serde_json::json!({ "memory": "m", "file": path_str(&path) }),
+    );
+    assert!(out.starts_with("Error"), "{out}");
+    assert_eq!(fs::read(&path).unwrap(), [0xff, 0xfe, 1, 2]);
+}

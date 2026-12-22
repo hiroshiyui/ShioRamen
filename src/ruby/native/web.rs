@@ -30,15 +30,7 @@ pub unsafe extern "C" fn shio_native_fetch_url(
         max_chars as usize
     };
 
-    let client = match crate::tools::http_client() {
-        Ok(c) => c,
-        Err(e) => {
-            unsafe { set_err(error_out, &e) };
-            return ptr::null();
-        }
-    };
-
-    match fetch_url_text(client, url, max_chars) {
+    match fetch_url_text(url, max_chars) {
         Ok(result) => set_result(result),
         Err(e) => {
             unsafe { set_err(error_out, &e) };
@@ -178,24 +170,21 @@ fn parse_search_snippets(body: &str, max_results: usize) -> Vec<String> {
         .collect()
 }
 
-fn fetch_url_text(
-    client: &reqwest::blocking::Client,
-    url: &str,
-    max_chars: usize,
-) -> Result<String, String> {
+fn fetch_url_text(url: &str, max_chars: usize) -> Result<String, String> {
     if !url.starts_with("http://") && !url.starts_with("https://") {
         return Err(format!(
             "only http:// and https:// URLs are supported, got: {url}"
         ));
     }
 
-    if crate::tools::is_private_host(url) || crate::tools::resolves_to_private(url) {
-        return Err(format!(
-            "requests to localhost and private network addresses are not allowed: {url}"
-        ));
+    let blocked =
+        || format!("requests to localhost and private network addresses are not allowed: {url}");
+    if crate::tools::is_private_host(url) {
+        return Err(blocked());
     }
+    let (host, addrs) = crate::tools::resolve_public(url).ok_or_else(blocked)?;
 
-    let response = client
+    let response = crate::tools::pinned_client(&host, &addrs)?
         .get(url)
         .timeout(std::time::Duration::from_secs(10))
         .send()
@@ -247,7 +236,10 @@ fn read_limited_text<R: Read>(mut reader: R, limit: usize) -> std::io::Result<St
 
 #[cfg(test)]
 mod tests {
-    use super::{read_limited_text, truncate_tool_text};
+    use super::{
+        fetch_url_text, parse_search_results, parse_search_snippets, percent_encode_query,
+        read_limited_text, truncate_tool_text,
+    };
     use std::io::Cursor;
 
     #[test]
@@ -274,5 +266,38 @@ mod tests {
     #[test]
     fn truncate_tool_text_returns_short_text_unchanged() {
         assert_eq!(truncate_tool_text("short", 100), "short");
+    }
+
+    #[test]
+    fn fetch_url_text_rejects_private_hosts_and_other_schemes() {
+        for url in [
+            "http://127.0.0.1/",
+            "http://localhost/",
+            "http://100.64.0.1/",
+        ] {
+            let err = fetch_url_text(url, 100).unwrap_err();
+            assert!(err.contains("not allowed"), "{err}");
+        }
+        assert!(fetch_url_text("file:///etc/passwd", 100).is_err());
+    }
+
+    #[test]
+    fn search_page_parsing_extracts_title_url_and_snippet() {
+        let body = r#"<a rel="nofollow" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fa&rut=1">An <b>Example</b></a>
+            <td class="result-snippet">Some <b>text</b></td>"#;
+        assert_eq!(
+            parse_search_results(body, 5),
+            vec![(
+                "An Example".to_string(),
+                "https://example.com/a".to_string()
+            )]
+        );
+        assert_eq!(parse_search_snippets(body, 5), vec!["Some text"]);
+        assert!(parse_search_results(body, 0).is_empty());
+    }
+
+    #[test]
+    fn percent_encode_query_escapes_reserved_and_unicode() {
+        assert_eq!(percent_encode_query("a b&c é"), "a+b%26c+%C3%A9");
     }
 }

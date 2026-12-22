@@ -103,6 +103,12 @@ pub unsafe extern "C" fn shio_native_read_file(
         }
     };
     match cached_read_file(p) {
+        // Never return altered content: tools write it back to the file.
+        Ok(content) if content.contains('\0') => {
+            let msg = format!("{p}: file appears to be binary (contains NUL bytes)");
+            unsafe { set_err(error_out, &msg) };
+            ptr::null()
+        }
         Ok(content) => set_result((*content).clone()),
         Err(e) => {
             // Provide a user-friendly hint for binary files (InvalidData from

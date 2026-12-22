@@ -25,7 +25,10 @@ define_tool(
 
   existing = begin
     Shio.read_file(file)
-  rescue
+  rescue => e
+    # Only a missing file counts as empty. Any other failure (binary content,
+    # permissions) must not lead to the file being overwritten.
+    raise "cannot read #{file}: #{e.message}" unless e.message.include?("(os error 2)")
     ""
   end
 

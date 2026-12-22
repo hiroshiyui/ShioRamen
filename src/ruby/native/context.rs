@@ -51,8 +51,14 @@ pub(super) unsafe fn set_err(error_out: *mut *const c_char, msg: &str) {
     });
 }
 
+/// Hand a result string to C.  Results are NUL-terminated, so embedded NULs
+/// (e.g. from binary shell output) are shown as U+FFFD.  Callers whose result
+/// may be written back to disk must reject NULs themselves — see `read_file`.
 pub(super) fn set_result(s: String) -> *const c_char {
-    let cstr = CString::new(s).unwrap_or_else(|_| c"<result contains nul>".to_owned());
+    let cstr = CString::new(s).unwrap_or_else(|e| {
+        let text = String::from_utf8_lossy(&e.into_vec()).replace('\0', "\u{FFFD}");
+        CString::new(text).unwrap_or_default()
+    });
     LAST_RESULT.with(|cell| {
         let ptr = cstr.as_ptr();
         *cell.borrow_mut() = Some(cstr);

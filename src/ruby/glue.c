@@ -25,24 +25,32 @@
  *   - Tool handler results arrive in Rust without surrounding quotes.
  *   - shio_tool_schemas_json output can be split on "\n" directly.
  *
+ * *len_out receives the byte length of whichever string is returned.  Ruby
+ * strings may contain embedded NULs, and mrb_string_value_cstr() raises on
+ * them; with no enclosing rescue that would abort the whole process.
+ *
  * The caller must copy either string before triggering another mRuby
  * allocation or GC cycle.
  */
-const char* shio_mrb_eval(mrb_state* mrb, const char* code, const char** error_out) {
+const char* shio_mrb_eval(mrb_state* mrb, const char* code, size_t* len_out, const char** error_out) {
     *error_out = NULL;
+    *len_out = 0;
     mrb_value result = mrb_load_string(mrb, code);
     if (mrb->exc) {
         mrb_value exc = mrb_obj_value(mrb->exc);
         mrb_value msg = mrb_inspect(mrb, exc);
-        *error_out = mrb_string_value_cstr(mrb, &msg);
+        *error_out = RSTRING_PTR(msg);
+        *len_out = (size_t)RSTRING_LEN(msg);
         mrb->exc = NULL;
         return NULL;
     }
     if (mrb_string_p(result)) {
-        return mrb_string_value_cstr(mrb, &result);
+        *len_out = (size_t)RSTRING_LEN(result);
+        return RSTRING_PTR(result);
     }
     mrb_value inspected = mrb_inspect(mrb, result);
-    return mrb_string_value_cstr(mrb, &inspected);
+    *len_out = (size_t)RSTRING_LEN(inspected);
+    return RSTRING_PTR(inspected);
 }
 
 /* ── Rust native implementations ─────────────────────────────────────────── */

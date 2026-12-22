@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
@@ -38,7 +39,7 @@ mod write_append_tests;
 use infer::infer_tool_name_from_args;
 pub(crate) use shell::check_shell_policy;
 pub(crate) use web::{
-    http_client, is_private_host, percent_decode, resolves_to_private, strip_html,
+    http_client, is_private_host, percent_decode, pinned_client, resolve_public, strip_html,
 };
 
 // ── Executor ─────────────────────────────────────────────────────────────────
@@ -63,6 +64,9 @@ pub struct ToolExecutor {
     pub shell_denylist: Vec<String>,
     /// mRuby VM for Ruby-hosted tool handlers (Phase B+).
     pub(crate) vm: Arc<Mutex<ShioVm>>,
+    /// Names registered in the VM, cached so calls can be resolved without
+    /// waiting on the VM lock (a tool may be holding it).
+    tool_names: Arc<HashSet<String>>,
 }
 
 impl ToolExecutor {
@@ -70,6 +74,8 @@ impl ToolExecutor {
     ///
     /// Returns an error if the mRuby VM fails to initialise.
     pub fn try_new() -> anyhow::Result<Self> {
+        let mut vm = ShioVm::new()?;
+        let tool_names = vm.tool_schemas()?.into_iter().map(|(n, _, _)| n).collect();
         Ok(Self {
             confirm_writes: false,
             confirm_shell: false,
@@ -77,22 +83,49 @@ impl ToolExecutor {
             max_tool_result_chars: DEFAULT_MAX_TOOL_RESULT_CHARS,
             shell_allowlist: Vec::new(),
             shell_denylist: Vec::new(),
-            vm: Arc::new(Mutex::new(ShioVm::new()?)),
+            vm: Arc::new(Mutex::new(vm)),
+            tool_names: Arc::new(tool_names),
         })
     }
 }
 
 impl ToolExecutor {
+    /// Rewrite a model-emitted call into the exact call that will be executed:
+    /// nested arguments are unwrapped and an unknown tool name is replaced by
+    /// the one inferred from its arguments.
+    ///
+    /// Every policy decision (plan mode, confirmation, prompts) must be made on
+    /// the resolved call — otherwise `bash {"command": …}` would be judged as an
+    /// unknown tool but executed as `run_shell`.  Resolving twice is a no-op.
+    pub fn resolve_call(&self, call: &ToolCallItem) -> ToolCallItem {
+        let mut resolved = call.clone();
+        let Ok(args) = parse_call_args(call) else {
+            return resolved; // execute_quiet reports the parse error
+        };
+        let mut args = unwrap_nested_tool_args(args, &call.function.name);
+        if !self.tool_names.contains(&call.function.name)
+            && let Some(inferred) = infer_tool_name_from_args(&args)
+        {
+            resolved.function.name = inferred.to_string();
+            args = unwrap_nested_tool_args(args, inferred);
+        }
+        resolved.function.arguments = args.to_string();
+        resolved
+    }
+
     /// Execute a tool call without producing any terminal output.
     /// Confirmation must be handled externally before calling this.
     /// Used by the TUI agent loop where stderr would corrupt the display.
     pub fn execute_quiet(&self, call: &ToolCallItem) -> String {
-        let args = match parse_call_args(call) {
-            Ok(args) => unwrap_nested_tool_args(args, call.function.name.as_str()),
-            Err(message) => return message,
-        };
+        let call = self.resolve_call(call);
+        if let Err(message) = parse_call_args(&call) {
+            return message;
+        }
         self.configure_native_context();
-        self.dispatch_with_inference(call.function.name.as_str(), &args)
+        match self.vm.lock() {
+            Ok(mut vm) => vm.call_tool(&call.function.name, &call.function.arguments),
+            Err(_) => "Error: VM mutex poisoned".to_string(),
+        }
     }
 
     fn configure_native_context(&self) {
@@ -104,28 +137,6 @@ impl ToolExecutor {
             });
         }
     }
-
-    fn dispatch_with_inference(&self, name: &str, args: &Value) -> String {
-        let args_json = args.to_string();
-        match self.vm.lock() {
-            Ok(mut guard) => {
-                let result = guard.call_tool(name, &args_json);
-                // When a local model hallucinates a tool name (e.g.
-                // "cloud_subprocess_filecontent" instead of "write_file"),
-                // try to infer the intended tool from the argument keys.
-                if result.starts_with("Error: unknown tool:")
-                    && let Some(inferred) = infer_tool_name_from_args(args)
-                {
-                    warn_tool(&format!(
-                        "unknown tool \"{name}\", inferred \"{inferred}\" from arguments"
-                    ));
-                    return guard.call_tool(inferred, &args_json);
-                }
-                result
-            }
-            Err(_) => "Error: VM mutex poisoned".to_string(),
-        }
-    }
 }
 
 fn parse_call_args(call: &ToolCallItem) -> Result<Value, String> {
@@ -133,18 +144,19 @@ fn parse_call_args(call: &ToolCallItem) -> Result<Value, String> {
         .map_err(|e| format!("Error parsing arguments: {e}"))
 }
 
-fn unwrap_nested_tool_args(args: Value, name: &str) -> Value {
+fn unwrap_nested_tool_args(mut args: Value, name: &str) -> Value {
     // Some local models wrap all arguments under the function name, e.g.
-    // {"patch_file": {"path": "..."}} instead of {"path": "..."}. Unwrap one
-    // level when that pattern is detected.
-    if let Value::Object(map) = &args
-        && map.len() == 1
-        && let Some(inner) = map.get(name)
-        && inner.is_object()
-    {
-        return inner.clone();
+    // {"patch_file": {"path": "..."}} instead of {"path": "..."}. Unwrap until
+    // the arguments are bare so the confirmation prompt can show them.
+    loop {
+        match &mut args {
+            Value::Object(map) if map.len() == 1 => match map.get_mut(name) {
+                Some(inner) if inner.is_object() => args = inner.take(),
+                _ => return args,
+            },
+            _ => return args,
+        }
     }
-    args
 }
 
 impl ToolExecutor {

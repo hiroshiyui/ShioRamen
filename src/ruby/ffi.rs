@@ -16,6 +16,7 @@ unsafe extern "C" {
     pub fn shio_mrb_eval(
         mrb: *mut MrbState,
         code: *const c_char,
+        len_out: *mut usize,
         error_out: *mut *const c_char,
     ) -> *const c_char;
 

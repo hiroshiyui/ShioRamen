@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #![allow(dead_code)]
-use std::ffi::{CStr, CString};
+use std::ffi::CString;
 use std::ptr;
 
 use anyhow::{Result, anyhow};
@@ -35,16 +35,21 @@ impl ShioVm {
     pub fn eval(&mut self, code: &str) -> Result<String, String> {
         let c_code = CString::new(code).map_err(|e| e.to_string())?;
         let mut error_ptr: *const std::ffi::c_char = ptr::null();
-        let result_ptr = unsafe { ffi::shio_mrb_eval(self.mrb, c_code.as_ptr(), &mut error_ptr) };
-        if result_ptr.is_null() {
-            let msg = if error_ptr.is_null() {
-                "unknown error".to_string()
-            } else {
-                unsafe { CStr::from_ptr(error_ptr).to_string_lossy().into_owned() }
-            };
-            Err(msg)
+        let mut len = 0usize;
+        let result_ptr =
+            unsafe { ffi::shio_mrb_eval(self.mrb, c_code.as_ptr(), &mut len, &mut error_ptr) };
+        // SAFETY: glue.c sets `len` to the byte length of the string it returns,
+        // which stays alive until the next mRuby allocation; we copy it here.
+        let copy = |p: *const std::ffi::c_char| {
+            let bytes = unsafe { std::slice::from_raw_parts(p.cast::<u8>(), len) };
+            String::from_utf8_lossy(bytes).into_owned()
+        };
+        if !result_ptr.is_null() {
+            Ok(copy(result_ptr))
+        } else if !error_ptr.is_null() {
+            Err(copy(error_ptr))
         } else {
-            Ok(unsafe { CStr::from_ptr(result_ptr).to_string_lossy().into_owned() })
+            Err("unknown error".to_string())
         }
     }
 
@@ -53,7 +58,9 @@ impl ShioVm {
     /// `"Error: unknown tool: <name>"` when the tool is not registered in Ruby
     /// (so the caller can fall through to the Rust dispatch arm).
     pub fn call_tool(&mut self, name: &str, args_json: &str) -> String {
-        let safe_name = name.replace('\\', "\\\\").replace('"', "\\\"");
+        // The name comes from the model: emit it as an escaped literal so that
+        // `#{...}` in it can never be interpolated (i.e. executed) by Ruby.
+        let ruby_name = value_to_ruby(&Value::String(name.to_string()));
         // Parse JSON on the Rust side and convert to a Ruby Hash literal with
         // string keys ("key" => value) so mRuby tool handlers can use args["key"].
         let ruby_args = match serde_json::from_str::<Value>(args_json) {
@@ -61,7 +68,7 @@ impl ShioVm {
             Err(_) => "{}".to_string(),
         };
         let code = format!(
-            "begin\n  t = $shio_tools[\"{safe_name}\"]\n  raise \"unknown tool: {safe_name}\" unless t\n  t.call({ruby_args})\nrescue => e\n  \"Error: #{{e.message}}\"\nend"
+            "begin\n  name = {ruby_name}\n  t = $shio_tools[name]\n  raise \"unknown tool: \" + name unless t\n  t.call({ruby_args})\nrescue => e\n  \"Error: #{{e.message}}\"\nend"
         );
         self.eval(&code).unwrap_or_else(|e| format!("Error: {e}"))
     }
@@ -240,7 +247,7 @@ fn value_to_ruby(v: &Value) -> String {
         Value::String(s) => format!(
             "\"{}\"",
             s.replace('\\', "\\\\")
-                .replace('\0', "\\0")
+                .replace('\0', "\\x00")
                 .replace('"', "\\\"")
                 .replace('\n', "\\n")
                 .replace('\r', "\\r")
@@ -249,5 +256,53 @@ fn value_to_ruby(v: &Value) -> String {
         Value::Number(n) => n.to_string(),
         Value::Bool(b) => b.to_string(),
         Value::Null => "nil".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn call_tool_does_not_interpolate_ruby_in_tool_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("injected.txt");
+        let name = format!("#{{Shio.write_file('{}', 'x')}}", path.display());
+        let out = ShioVm::new().unwrap().call_tool(&name, "{}");
+        assert_eq!(out, format!("Error: unknown tool: {name}"));
+        assert!(!path.exists(), "Ruby embedded in a tool name was executed");
+    }
+
+    #[test]
+    fn eval_returns_strings_containing_nul() {
+        let mut vm = ShioVm::new().unwrap();
+        assert_eq!(vm.eval("\"a\\x00b\"").unwrap(), "a\0b");
+        assert!(vm.eval("raise \"a\\x00b\"").is_err());
+    }
+
+    #[test]
+    fn nul_followed_by_digit_round_trips() {
+        let lit = value_to_ruby(&Value::String("\u{0}12".into()));
+        assert_eq!(ShioVm::new().unwrap().eval(&lit).unwrap(), "\u{0}12");
+    }
+
+    #[test]
+    fn call_tool_with_nul_argument_does_not_abort() {
+        let out = ShioVm::new()
+            .unwrap()
+            .call_tool("read_many_files", r#"{"paths":["a\u0000b"]}"#);
+        assert!(out.contains("Error"), "{out:?}");
+    }
+
+    #[test]
+    fn tool_schemas_survive_control_characters_in_descriptions() {
+        let mut vm = ShioVm::new().unwrap();
+        let before = vm.tool_schemas().unwrap().len();
+        vm.eval("define_tool('t', \"a\\n\\t\\e\\\"b\\\\\", {}) { |a| 'x' }")
+            .unwrap();
+        let schemas = vm.tool_schemas().unwrap();
+        assert_eq!(schemas.len(), before + 1);
+        let t = schemas.iter().find(|(n, _, _)| n == "t").unwrap();
+        assert_eq!(t.1, "a\n\t\u{1b}\"b\\");
     }
 }

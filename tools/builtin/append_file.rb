@@ -26,7 +26,12 @@ define_tool(
   # for any follow-up insert_after_line call. Use bytesize (not length,
   # which returns characters in Ruby) so the byte count is accurate for
   # non-ASCII content.
-  full = Shio.read_file(path)
+  full = begin
+    Shio.read_file(path)
+  rescue
+    # The append itself succeeded; only the line count is unavailable.
+    next "Appended #{content.bytesize} bytes to #{path}"
+  end
   lines = full.split("\n", -1)
   lines.pop if full.end_with?("\n") && lines.last == ""
   "Appended #{content.bytesize} bytes to #{path} " \

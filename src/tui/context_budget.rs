@@ -44,16 +44,18 @@ pub(super) fn msg_size(m: &Message) -> usize {
 }
 
 /// Drop the oldest non-system messages from `msgs` until the total content
-/// length in bytes fits within `budget`.  The system prompt (index 0) is
-/// always kept.  Returns the number of messages removed.
+/// length in bytes fits within `budget`.  The system prompt (index 0) and the
+/// last message (the one being answered) are always kept.
+/// Returns the number of messages removed.
 pub(super) fn trim_to_budget(msgs: &mut Vec<Message>, budget: usize) -> usize {
-    trim_to_budget_before(msgs, budget, msgs.len())
+    trim_to_budget_before(msgs, budget, msgs.len().saturating_sub(1))
 }
 
 /// Like [`trim_to_budget`] but only removes messages before index
 /// `protected_from`.  Messages at or after that index are never touched,
 /// preserving the current agent turn's tool results.
-/// Returns the number of messages removed.
+/// Returns the number of messages removed; the caller must shift its own
+/// indices into `msgs` down by that amount.
 pub(super) fn trim_to_budget_before(
     msgs: &mut Vec<Message>,
     budget: usize,
@@ -70,6 +72,12 @@ pub(super) fn trim_to_budget_before(
         msgs.remove(1);
         protected_from -= 1;
         dropped += 1;
+        // Results whose tool-call message is gone would be orphans.
+        while protected_from > 1 && msgs[1].role == "tool" {
+            msgs.remove(1);
+            protected_from -= 1;
+            dropped += 1;
+        }
     }
     dropped
 }

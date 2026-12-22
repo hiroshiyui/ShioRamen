@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::sync::OnceLock;
 
 fn static_regex(pattern: &'static str) -> regex::Regex {
@@ -7,6 +8,25 @@ fn static_regex(pattern: &'static str) -> regex::Regex {
 }
 
 // ── Shared HTTP client ────────────────────────────────────────────────────────
+
+fn client_builder() -> reqwest::blocking::ClientBuilder {
+    reqwest::blocking::Client::builder()
+        .user_agent("ShioRamen/0.1 (local AI assistant)")
+        // Disable automatic redirects to prevent SSRF bypass via 302 to private hosts.
+        .redirect(reqwest::redirect::Policy::none())
+}
+
+/// Build a client that connects to `host` only at the given, already vetted
+/// addresses.
+pub(crate) fn pinned_client(
+    host: &str,
+    addrs: &[SocketAddr],
+) -> Result<reqwest::blocking::Client, String> {
+    client_builder()
+        .resolve_to_addrs(host, addrs)
+        .build()
+        .map_err(|e| format!("failed to initialise HTTP client: {e}"))
+}
 
 /// Return the process-wide blocking HTTP client, or an error string if the
 /// TLS backend failed to initialise. The client is constructed once and
@@ -17,10 +37,7 @@ pub(crate) fn http_client() -> Result<&'static reqwest::blocking::Client, String
     if let Some(c) = CLIENT.get() {
         return Ok(c);
     }
-    let built = reqwest::blocking::Client::builder()
-        .user_agent("ShioRamen/0.1 (local AI assistant)")
-        // Disable automatic redirects to prevent SSRF bypass via 302 to private hosts.
-        .redirect(reqwest::redirect::Policy::none())
+    let built = client_builder()
         .build()
         .map_err(|e| format!("Error: failed to initialise HTTP client: {e}"))?;
     // get_or_init guarantees only one value is stored even under contention;
@@ -116,15 +133,29 @@ pub(crate) fn strip_html(html: &str) -> String {
     s.trim().to_string()
 }
 
-/// Return `true` if the given IPv4 octets belong to a private, loopback,
-/// link-local, or unspecified range.
-fn is_private_ipv4(o: [u8; 4]) -> bool {
-    o[0] == 127                                 // 127.0.0.0/8 loopback
-        || o[0] == 10                            // 10.0.0.0/8
-        || (o[0] == 172 && (16..=31).contains(&o[1])) // 172.16.0.0/12
-        || (o[0] == 192 && o[1] == 168)         // 192.168.0.0/16
-        || (o[0] == 169 && o[1] == 254)         // 169.254.0.0/16 IMDS / link-local
-        || o == [0, 0, 0, 0] // unspecified
+/// Return `true` if the address is private, loopback, link-local, shared
+/// (carrier-grade NAT) or unspecified.
+fn is_private_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local() // includes the 169.254.169.254 IMDS endpoint
+                || (o[0] == 100 && (64..=127).contains(&o[1])) // 100.64.0.0/10
+                || o[0] == 0 // 0.0.0.0/8 "this host"
+        }
+        IpAddr::V6(v6) => {
+            let segs = v6.segments();
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || (segs[0] & 0xfe00) == 0xfc00 // fc00::/7 unique local
+                || (segs[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local
+                || v6
+                    .to_ipv4_mapped()
+                    .is_some_and(|v4| is_private_ip(IpAddr::V4(v4)))
+        }
+    }
 }
 
 /// Strip the surrounding `[...]` from an IPv6 host literal as serialized by the
@@ -148,83 +179,30 @@ pub(crate) fn is_private_host(url: &str) -> bool {
     };
     let host_lc = host_without_brackets(host).to_ascii_lowercase();
 
-    // Textual localhost / unspecified.
-    if matches!(host_lc.as_str(), "localhost" | "::1" | "::" | "0.0.0.0") {
+    if host_lc == "localhost" || host_lc.ends_with(".localhost") {
         return true;
     }
     // .local mDNS names resolve to the LAN.
     if host_lc.ends_with(".local") {
         return true;
     }
-
-    // IPv4 private / loopback / link-local ranges.
-    if let Ok(ipv4) = host_lc.parse::<std::net::Ipv4Addr>() {
-        return is_private_ipv4(ipv4.octets());
-    }
-
-    // IPv6: loopback, unspecified, unique-local (fc00::/7), link-local (fe80::/10),
-    // and IPv4-mapped addresses (::ffff:x.x.x.x) -- re-check the embedded IPv4.
-    if let Ok(ipv6) = host_lc.parse::<std::net::Ipv6Addr>() {
-        if ipv6.is_loopback() || ipv6.is_unspecified() {
-            return true;
-        }
-        let segs = ipv6.segments();
-        if (segs[0] & 0xfe00) == 0xfc00 || (segs[0] & 0xffc0) == 0xfe80 {
-            return true;
-        }
-        if let Some(ipv4) = ipv6.to_ipv4_mapped() {
-            return is_private_ipv4(ipv4.octets());
-        }
-        return false;
-    }
-
-    false
+    host_lc.parse::<IpAddr>().is_ok_and(is_private_ip)
 }
 
-/// Resolve the URL's hostname via DNS and check whether *any* resolved IP
-/// falls into a private range. Returns `true` (blocked) if resolution
-/// yields at least one private IP, or if the hostname cannot be resolved
-/// (fail-closed).
-pub(crate) fn resolves_to_private(url: &str) -> bool {
-    let Ok(parsed) = reqwest::Url::parse(url) else {
-        return true;
-    };
-    let Some(host) = parsed.host_str() else {
-        return true;
-    };
-    let Some(port) = parsed.port_or_known_default() else {
-        return true;
-    };
-    let host = host_without_brackets(host);
-    use std::net::ToSocketAddrs;
-    let Ok(addrs) = (host, port).to_socket_addrs() else {
-        // Resolution failed -- fail-closed: block the request.
-        return true;
-    };
-    for addr in addrs {
-        match addr.ip() {
-            std::net::IpAddr::V4(ip) => {
-                if is_private_ipv4(ip.octets()) {
-                    return true;
-                }
-            }
-            std::net::IpAddr::V6(ip) => {
-                if ip.is_loopback() || ip.is_unspecified() {
-                    return true;
-                }
-                let segs = ip.segments();
-                if (segs[0] & 0xfe00) == 0xfc00 || (segs[0] & 0xffc0) == 0xfe80 {
-                    return true;
-                }
-                if let Some(ipv4) = ip.to_ipv4_mapped()
-                    && is_private_ipv4(ipv4.octets())
-                {
-                    return true;
-                }
-            }
-        }
+/// Resolve the URL's host and return `(host, addresses)`, or `None` (blocked)
+/// if resolution fails or *any* address is private.
+///
+/// The request must be pinned to the returned addresses: resolving again at
+/// connect time would let a rebinding DNS server answer differently.
+pub(crate) fn resolve_public(url: &str) -> Option<(String, Vec<SocketAddr>)> {
+    let parsed = reqwest::Url::parse(url).ok()?;
+    let host = host_without_brackets(parsed.host_str()?).to_string();
+    let port = parsed.port_or_known_default()?;
+    let addrs: Vec<SocketAddr> = (host.as_str(), port).to_socket_addrs().ok()?.collect();
+    if addrs.is_empty() || addrs.iter().any(|a| is_private_ip(a.ip())) {
+        return None;
     }
-    false
+    Some((host, addrs))
 }
 
 #[cfg(test)]
@@ -371,32 +349,32 @@ mod tests {
     }
 
     #[test]
-    fn resolves_to_private_blocks_localhost() {
+    fn resolve_public_blocks_localhost() {
         // "localhost" should resolve to 127.0.0.1 or ::1 on all platforms.
-        assert!(resolves_to_private("http://localhost/"));
-        assert!(resolves_to_private("http://localhost:8080/path"));
+        assert!(resolve_public("http://localhost/").is_none());
+        assert!(resolve_public("http://localhost:8080/path").is_none());
     }
 
     #[test]
-    fn resolves_to_private_invalid_url_fails_closed() {
-        assert!(resolves_to_private("not a url"));
-        assert!(resolves_to_private("http://"));
+    fn resolve_public_invalid_url_fails_closed() {
+        assert!(resolve_public("not a url").is_none());
+        assert!(resolve_public("http://").is_none());
     }
 
     #[test]
-    fn resolves_to_private_bracketed_ipv6_loopback_blocked() {
+    fn resolve_public_bracketed_ipv6_loopback_blocked() {
         // host_str returns "[::1]"; without bracket stripping ToSocketAddrs
         // would fail to parse and we'd block via fail-closed for the wrong
         // reason. With stripping, the literal parses as ::1 directly.
-        assert!(resolves_to_private("http://[::1]/"));
-        assert!(resolves_to_private("http://[::1]:8080/"));
+        assert!(resolve_public("http://[::1]/").is_none());
+        assert!(resolve_public("http://[::1]:8080/").is_none());
     }
 
     #[test]
-    fn resolves_to_private_bracketed_public_ipv6_allowed() {
+    fn resolve_public_bracketed_public_ipv6_allowed() {
         // Public IPv6 literal must pass after bracket stripping — no DNS
         // needed since ToSocketAddrs parses the address directly.
-        assert!(!resolves_to_private("https://[2606:4700:4700::1111]/dns"));
+        assert!(resolve_public("https://[2606:4700:4700::1111]/dns").is_some());
     }
 
     #[test]
@@ -405,5 +383,33 @@ mod tests {
         assert_eq!(host_without_brackets("example.com"), "example.com");
         assert_eq!(host_without_brackets("[unclosed"), "[unclosed");
         assert_eq!(host_without_brackets("unopened]"), "unopened]");
+    }
+
+    #[test]
+    fn is_private_host_shared_and_this_host_ranges() {
+        assert!(is_private_host("http://100.64.0.1/"));
+        assert!(is_private_host("http://100.127.255.255/"));
+        assert!(!is_private_host("http://100.128.0.1/"));
+        assert!(is_private_host("http://0.1.2.3/"));
+        assert!(is_private_host("http://foo.localhost/"));
+    }
+
+    #[test]
+    fn pinned_client_connects_only_to_given_address() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = s.read(&mut [0u8; 1024]);
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\npinned")
+                .unwrap();
+        });
+        // `.invalid` never resolves, so success proves DNS was not consulted.
+        let client = pinned_client("pin.invalid", &[addr]).unwrap();
+        let url = format!("http://pin.invalid:{}/", addr.port());
+        let body = client.get(url).send().unwrap().text().unwrap();
+        assert_eq!(body, "pinned");
+        server.join().unwrap();
     }
 }
