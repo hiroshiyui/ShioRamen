@@ -3,4 +3,5 @@
 	url = https://github.com/ggml-org/llama.cpp.git
 [submodule "vendor/mruby"]
 	path = vendor/mruby
+	ignore = untracked
 	url = https://github.com/mruby/mruby.git
