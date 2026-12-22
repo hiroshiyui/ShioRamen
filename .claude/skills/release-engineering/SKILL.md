@@ -5,7 +5,7 @@ description: Cut a versioned release for this Rust project. Analyzes conventiona
 
 # Release Engineering
 
-Cut a complete, well-documented release: version bump → changelog → commit → tag → GitHub release → push.
+Cut a complete, well-documented release: version bump → changelog → commit → tag → push → GitHub release.
 
 ## Step 1: Validate the release environment
 
@@ -179,43 +179,40 @@ git log --oneline -3
 git tag --sort=-version:refname | head -3
 ```
 
-## Step 8: Create the GitHub release
+## Step 8: Push commits and tags
 
-Extract the new release section from `CHANGELOG.md` to use as the release body:
+Push before creating the GitHub release: if the tag is not on the remote yet,
+`gh release create` makes its own lightweight tag instead of using the annotated one.
 
-```bash
-awk '/^## \[v{NEW_VERSION}\]/,/^## \[v/' CHANGELOG.md | head -n -1
-```
-
-Then create the GitHub release:
+Push the release commit and the new tag together. With `--atomic`, either both
+land or neither does:
 
 ```bash
-gh release create "v{NEW_VERSION}" \
-  --title "v{NEW_VERSION}" \
-  --notes "$(awk '/^## \[v{NEW_VERSION}\]/,/^## \[v/' CHANGELOG.md | head -n -1)"
+git push --atomic origin main "v{NEW_VERSION}"
 ```
 
-If this is the first ever release (no previous section), use:
-```bash
-gh release create "v{NEW_VERSION}" \
-  --title "v{NEW_VERSION}" \
-  --notes-file <(awk '/^## \[v{NEW_VERSION}\]/,0' CHANGELOG.md)
-```
-
-## Step 9: Push commits and tags
-
-Push the release commit and the new tag together:
-
-```bash
-git push origin main
-git push origin "v{NEW_VERSION}"
-```
-
-If the push is rejected (upstream diverged), **do not force push**. Rebase and retry:
+If the push is rejected (upstream diverged), **do not force push**. Rebase, then
+recreate the local tag (the rebase replaced the commit it pointed to) and retry:
 ```bash
 git pull --rebase origin main
-git push origin main
-git push origin "v{NEW_VERSION}"
+git tag -f -a "v{NEW_VERSION}" -m "Release v{NEW_VERSION}"
+git push --atomic origin main "v{NEW_VERSION}"
+```
+
+## Step 9: Create the GitHub release
+
+Use the new section of `CHANGELOG.md` as the release body. Print it first and
+check that it is complete and not empty:
+
+```bash
+awk '/^## \[v/ { p = index($0, "## [v{NEW_VERSION}]") == 1 } p' CHANGELOG.md
+```
+
+Then create the GitHub release (`--verify-tag` aborts if the tag was not pushed):
+
+```bash
+awk '/^## \[v/ { p = index($0, "## [v{NEW_VERSION}]") == 1 } p' CHANGELOG.md |
+  gh release create "v{NEW_VERSION}" --verify-tag --title "v{NEW_VERSION}" --notes-file -
 ```
 
 ## Step 10: Install the new release locally
