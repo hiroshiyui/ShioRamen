@@ -12,7 +12,8 @@ AGENTS.md                           ← project-specific AI instructions
 build.rs                            ← mRuby build phase + C glue compile
 envsetup.sh                         ← one-shot llama.cpp build + install
 src/
-  main.rs                           ← CLI (clap), command dispatch, trust prompt
+  main.rs                           ← CLI (clap), command dispatch
+  trust.rs                          ← directory trust prompt and remembered directories
   config.rs                         ← ShioConfig / Config structs, defaults
   server.rs                         ← ServerProcess: spawn or connect to llama-server
   client.rs                         ← LlamaClient: HTTP to /v1/chat/completions
@@ -92,10 +93,10 @@ ToolDef { kind: "function", function: FunctionSpec { name, description, paramete
 
 | Method | Use |
 |---|---|
-| `chat_agent(messages, temp, tools)` | Agentic turn — returns `AgentTurn` |
-| `chat_collect(messages, temp)` | Collect full response (no streaming) |
-| `chat_stream(messages, temp)` | Stream tokens to stdout |
-| `chat_stream_cb(messages, temp, on_token)` | Stream with per-token callback |
+| `chat_agent_stream(messages, sampling, tools, on_token)` | Agentic turn — returns `AgentTurn` |
+| `chat_collect(messages, sampling)` | Collect full response; error if empty or cut off by the token limit |
+| `chat_stream(messages, sampling)` | Stream tokens to stdout |
+| `chat_stream_cb(messages, sampling, on_token)` | Stream with per-token callback |
 
 ---
 
@@ -103,8 +104,11 @@ ToolDef { kind: "function", function: FunctionSpec { name, description, paramete
 
 `ServerProcess` either spawns a child `llama-server` or wraps an external URL.
 
-- `spawn(config)` — starts `llama-server`, polls `GET /health` until ready (30 s timeout)
+- `spawn(config)` — starts `llama-server`, polls `GET /health` until ready (120 s timeout)
 - `external(url)` — wraps an already-running server (no child process)
+- Before launching, `trust::require_for_server` asks whether the working directory is trusted,
+  because `server.bin` comes from it. Approved directories are remembered in
+  `~/.local/share/shio/trusted_dirs`. Skipped when `--server-bin` is given
 - If a server is already responding at the target URL, reuses it instead of spawning a duplicate
 
 ---
@@ -142,7 +146,7 @@ The model runs on a background task. Communication is via `mpsc` channel:
 
 - Tool results capped at `max_tool_result_chars` = `ctx_size * 4 * 75%` (min 24 000)
 - History trimmed to ~85% of context budget before each dispatch (`trim_to_budget_before`)
-- Oldest non-system messages dropped first
+- Oldest non-system messages dropped first; the message being answered and the current turn are never dropped
 - Inside the agent loop, `stub_oldest_tool_results_in_turn` replaces oldest current-turn `role:"tool"` results with a stub when current-turn history alone exceeds budget; the newest tool result is always preserved
 - After each `read_file`, `list_directory`, or `fetch_url` call, `supersede_prior_tool_for_key` stubs earlier results from the same tool on the same `path`/`url` so chunked or repeated reads stay flat in context. Stubs replace the message body but keep `tool_call_id` pairing valid for chat templates
 - Auto-`/compact` triggers between turns when usage ≥ 80%
@@ -169,18 +173,29 @@ vm: Arc<Mutex<ShioVm>>       — mRuby VM for all dispatch
 
 ### Shell sandboxing
 
-Before `run_shell` executes a command, `check_shell_policy` splits it on shell
-metacharacters (`;`, `|`, `&&`, `` ` ``, `$(…)`) and extracts the first token of
-each segment. Each token is checked against the allowlist and denylist:
+Before `run_shell` executes a command, `check_shell_policy` splits it into simple
+commands with a quote-aware lexer and checks the program name of each:
 
-- **Allowlist non-empty:** every token must appear in the list, or the command is rejected.
-- **Denylist non-empty:** any token on the list causes the command to be rejected.
+- **Allowlist non-empty:** every program must appear in the list exactly as written
+  (`./evil/cargo` does not match `cargo`).
+- **Denylist non-empty:** any listed program is rejected, also when given by path
+  (`/usr/bin/curl` matches `curl`).
 - **Both set:** command must pass the allowlist *and* not appear on the denylist.
 - **Both empty:** all commands allowed (default, backward-compatible).
 
+Commands started through `env`, `xargs`, `sudo`, `timeout`, `find -exec`, … are checked too.
+While a list is set, constructs that cannot be analysed are rejected: `$(…)`, backticks,
+`<(…)`, `sh -c`, `eval`, and program names containing expansions.
+
+The policy is a guardrail against mistakes, **not a sandbox**: an allowed program can still
+start others by its own means (git aliases, build scripts, …). `confirm_shell` is the real
+safety barrier.
+
 ### Dispatch flow
 
-1. Parse `arguments` JSON; unwrap one level if model wraps under function name
+1. `resolve_call(call)` — unwrap arguments nested under the function name and replace an
+   unknown tool name with the one inferred from the arguments. The agent loop does this
+   *before* the plan-mode and confirmation checks, so they judge what will really run
 2. Set thread-locals: `LSP_CONFIG_JSON`, `SHELL_ALLOWLIST`, `SHELL_DENYLIST`
 3. `vm.call_tool(name, args_json)` — Ruby handler runs, returns result string
 
@@ -189,7 +204,9 @@ each segment. Each token is checked against the allowlist and denylist:
 | Function | Purpose |
 |---|---|
 | `http_client()` | Process-wide `reqwest::blocking::Client` (OnceLock) |
-| `is_private_host(url)` | SSRF guard — blocks loopback, RFC 1918, link-local, IMDS |
+| `is_private_host(url)` | SSRF guard — blocks loopback, RFC 1918, CGNAT, link-local, IMDS |
+| `resolve_public(url)` | Resolve a host once; `None` if any address is private |
+| `pinned_client(host, addrs)` | Client that connects only to those vetted addresses (prevents DNS rebinding) |
 | `strip_html(html)` | Remove tags, decode entities, drop script/style |
 | `percent_decode(s)` | URL percent-decoding with UTF-8 support |
 

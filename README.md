@@ -278,6 +278,8 @@ Already-downloaded files are skipped.
 
 ### `doctor`
 
+Exits with status 1 if any check fails.
+
 Check that all required components are present and working.
 
 ```
@@ -365,6 +367,7 @@ confirm_writes = true                   # default — ask [y/N] before the model
 confirm_shell  = true                   # default — ask [y/N] before the model runs shell commands
 
 # Shell command sandboxing (optional — both empty = unrestricted)
+# A guardrail, not a sandbox — keep confirm_shell on.
 # shell_allowlist = ["cargo", "git", "grep", "ls"]   # only these commands allowed
 # shell_denylist  = ["rm", "curl", "wget", "ssh"]    # these commands always blocked
 

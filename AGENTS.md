@@ -38,6 +38,7 @@ Always run `cargo test` after any change. Never leave failing tests.
 | `src/ask.rs` | `shio ask` one-shot subcommand |
 | `src/doctor.rs` | `shio doctor` health check |
 | `src/pull.rs` | `shio pull` model downloader |
+| `src/trust.rs` | Directory trust prompt and remembered directories |
 | `src/init.rs` | `shio init` config scaffolding |
 
 ## Architecture Notes
@@ -85,4 +86,4 @@ Do not introduce new `Color::` literals; map everything to an existing `SOL_*` c
 - Colour constants must remain Solarized — do not introduce arbitrary `Rgb` values outside the `SOL_*` block.
 - The `line_starts` / `cursor_line_col` helpers own all multi-line cursor math; do not duplicate offset arithmetic elsewhere in `tui.rs`.
 - `fence_prefix_len` is the single source of truth for detecting markdown code fences — use it instead of ad-hoc prefix checks.
-- Tool confirmation (`needs_confirm`) checks `confirm_writes` and `confirm_shell` flags from `ToolExecutor`; do not bypass this in new tools.
+- Tool confirmation (`needs_confirm`) checks `confirm_writes` and `confirm_shell` flags from `ToolExecutor`; do not bypass this in new tools. Any tool that writes files must be listed there, and calls must go through `ToolExecutor::resolve_call` first.
