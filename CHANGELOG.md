@@ -5,6 +5,40 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v1.9.0] — 2026-12-22
+
+### Upgrade notes
+- `ask`, `edit`, `serve` and `chat` ask once per directory before launching `llama-server`. Without a terminal they refuse to launch it from an untrusted directory: run `shio` there once and approve it, pass `--server-bin`, or use `--no-spawn` with a running server.
+- A malformed `shio.toml` is now an error instead of being silently replaced by defaults.
+- `write_todos` and `save_memory` now ask for approval while `confirm_writes` is on.
+- `shio doctor` exits with status 1 if any check fails.
+
+### Added
+- (trust): directory trust check before running a server binary from the working directory; approved directories are remembered in the user data directory.
+
+### Fixed
+- (tools): misnamed tool calls are resolved before the plan-mode and confirmation checks; previously they could run without approval.
+- (tools): tool names passed to the embedded Ruby VM are escaped, closing a code injection.
+- (tools): the shell allowlist/denylist uses a quote-aware lexer, closing bypasses via newlines, absolute paths, `find -exec` and process substitution. It remains a guardrail, not a sandbox.
+- (tools): files containing NUL bytes are rejected instead of being destroyed or aborting the process; `save_memory` no longer overwrites a file it cannot read.
+- (web): fetches connect only to the addresses that were vetted, preventing DNS rebinding; `100.64.0.0/10` is blocked.
+- (tui): the confirmation prompt shows the whole command, escapes invisible characters and says when something does not fit.
+- (tui): trimming never drops the current question or its tool results; denying a call answers every call in the batch; Esc also cancels `/compact` and `/include` and discards late results.
+- (tui): scrolling up is no longer undone by new output, and rendered lines are cached.
+- (client): slow generations are no longer cut off after 300 s, truncated output is reported, and generated tool-call IDs are unique.
+- (edit): leading indentation and the original trailing newline are preserved.
+- (lsp): changed files are resent to the server, and dead servers are restarted.
+- (session): saved conversations are readable only by their owner.
+- (pull): URL queries and fragments are no longer part of the downloaded filename.
+- (server): health checks time out after 3 s.
+
+### Documentation
+- Described directory trust, tool-call resolution and the limits of the shell policy.
+
+### Maintenance
+- (deps): updated dependencies to clear all `cargo audit` findings.
+- (vendor): the `mruby` submodule no longer shows as modified after a build.
+
 ## [v1.8.4] — 2026-06-21
 
 ### Maintenance
