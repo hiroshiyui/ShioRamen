@@ -41,25 +41,26 @@ pub(super) fn extract_embedded_tool_calls(text: &str) -> Vec<ToolCallItem> {
         let trimmed = block.trim();
 
         // Strategy 1: JSON format: {"name": "func", "arguments": { ... }}
-        if let Some(item) = try_parse_json_tool_call(i, trimmed) {
+        if let Some(item) = try_parse_json_tool_call(trimmed) {
             calls.push(item);
             continue;
         }
 
         // Strategy 2: Python function-call format used by peg-gemma4.
-        if let Some(item) = try_parse_funcall_tool_call(i, trimmed) {
+        if let Some(item) = try_parse_funcall_tool_call(trimmed) {
             calls.push(item);
             continue;
         }
 
-        eprintln!("[shio] embedded tool call block {i}: could not parse as JSON or function call");
+        // Not stderr: this runs while the TUI owns the terminal.
+        log::warn!("embedded tool call block {i}: could not parse as JSON or function call");
     }
     calls
 }
 
 /// Try to parse a `<tool_call>` block as JSON:
 /// `{"name": "func", "arguments"|"parameters": { ... }}`
-fn try_parse_json_tool_call(index: usize, block: &str) -> Option<ToolCallItem> {
+fn try_parse_json_tool_call(block: &str) -> Option<ToolCallItem> {
     let v = match serde_json::from_str::<serde_json::Value>(block) {
         Ok(v) => v,
         Err(_) => {
@@ -80,7 +81,7 @@ fn try_parse_json_tool_call(index: usize, block: &str) -> Option<ToolCallItem> {
         })
         .unwrap_or_else(|| "{}".to_string());
     Some(ToolCallItem {
-        id: format!("embedded_{index}"),
+        id: super::unique_call_id(),
         kind: "function".to_string(),
         function: ToolCallFunction {
             name: name.to_string(),
@@ -93,7 +94,7 @@ fn try_parse_json_tool_call(index: usize, block: &str) -> Option<ToolCallItem> {
 /// `func_name(key="val", key2="val2")`
 ///
 /// This is the format used by Gemma 4 models via the peg-gemma4 chat format.
-fn try_parse_funcall_tool_call(index: usize, block: &str) -> Option<ToolCallItem> {
+fn try_parse_funcall_tool_call(block: &str) -> Option<ToolCallItem> {
     // Find function name: everything before the first '('.
     let paren = block.find('(')?;
     let name = block[..paren].trim();
@@ -110,7 +111,7 @@ fn try_parse_funcall_tool_call(index: usize, block: &str) -> Option<ToolCallItem
 
     let args_json = serde_json::to_string(&args).ok()?;
     Some(ToolCallItem {
-        id: format!("embedded_{index}"),
+        id: super::unique_call_id(),
         kind: "function".to_string(),
         function: ToolCallFunction {
             name: name.to_string(),
@@ -472,5 +473,15 @@ mod tests {
         let kwargs = "path=\"a.txt\", content=\"line1\nline2\"";
         let map = parse_kwargs(kwargs);
         assert_eq!(map["content"].as_str().unwrap(), "line1\nline2");
+    }
+
+    #[test]
+    fn embedded_call_ids_are_unique_across_turns() {
+        let text =
+            r#"<tool_call>{"name":"a","arguments":{}}</tool_call><tool_call>b(x=1)</tool_call>"#;
+        let mut calls = extract_embedded_tool_calls(text);
+        calls.extend(extract_embedded_tool_calls(text));
+        let ids: std::collections::HashSet<_> = calls.iter().map(|c| &c.id).collect();
+        assert_eq!(ids.len(), 4);
     }
 }

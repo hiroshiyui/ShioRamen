@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use anyhow::{Result, anyhow};
+use anyhow::Result;
 use futures_util::StreamExt;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
+use std::time::Duration;
 
 mod tool_parse;
 use tool_parse::extract_embedded_tool_calls;
@@ -234,22 +235,6 @@ struct ChatRequest<'a> {
     tool_choice: Option<&'static str>,
 }
 
-// Non-streaming response
-#[derive(Deserialize)]
-struct ChatResponse {
-    choices: Vec<CompletionChoice>,
-}
-
-#[derive(Deserialize)]
-struct CompletionChoice {
-    message: CompletionMessage,
-}
-
-#[derive(Deserialize)]
-struct CompletionMessage {
-    content: Option<String>,
-}
-
 // Streaming response
 #[derive(Deserialize)]
 struct StreamChunk {
@@ -259,6 +244,7 @@ struct StreamChunk {
 #[derive(Deserialize)]
 struct ChunkChoice {
     delta: Delta,
+    finish_reason: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -292,6 +278,27 @@ struct ToolCallBuilder {
     arguments: String,
 }
 
+/// Longest silence tolerated on a chat request.  This bounds the gap between
+/// reads, not the whole response, so slow generations can run indefinitely; it
+/// must still be long enough for prompt processing on slow hardware.
+const READ_TIMEOUT: Duration = Duration::from_secs(600);
+/// Total time allowed for small status requests (`/props`, `/slots`).
+const STATUS_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Shown (but not stored in history) when the server hit the token limit.
+const TRUNCATED_NOTICE: &str = "\n\n[output truncated: token limit reached]";
+
+/// Generate an ID for a tool call the server did not label.  IDs must be unique
+/// across turns and resumed sessions because history is indexed by them.
+fn unique_call_id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    format!("shio_{nanos:x}_{}", NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
 // ── Client ───────────────────────────────────────────────────────────────────
 
 #[derive(Clone)]
@@ -303,8 +310,8 @@ pub struct LlamaClient {
 impl LlamaClient {
     pub fn new(base_url: String) -> Self {
         let http = Client::builder()
-            .timeout(std::time::Duration::from_secs(300))
-            .connect_timeout(std::time::Duration::from_secs(10))
+            .read_timeout(READ_TIMEOUT)
+            .connect_timeout(Duration::from_secs(10))
             .build()
             .unwrap_or_else(|_| Client::new());
         Self { http, base_url }
@@ -355,6 +362,7 @@ impl LlamaClient {
         // Accumulate tool-call deltas keyed by index.
         let mut tool_builders: Vec<ToolCallBuilder> = Vec::new();
 
+        let mut truncated = false;
         let mut done = false;
         while !done {
             let Some(chunk) = byte_stream.next().await else {
@@ -389,6 +397,8 @@ impl LlamaClient {
                 let Some(choice) = sc.choices.first() else {
                     continue;
                 };
+
+                truncated |= choice.finish_reason.as_deref() == Some("length");
 
                 // Text content → stream to caller.
                 if let Some(token) = choice.delta.content.as_deref()
@@ -426,11 +436,10 @@ impl LlamaClient {
         if !tool_builders.is_empty() && tool_builders.iter().any(|b| !b.name.is_empty()) {
             let calls: Vec<ToolCallItem> = tool_builders
                 .into_iter()
-                .enumerate()
-                .filter(|(_, b)| !b.name.is_empty())
-                .map(|(i, b)| ToolCallItem {
+                .filter(|b| !b.name.is_empty())
+                .map(|b| ToolCallItem {
                     id: if b.id.is_empty() {
-                        format!("call_{i}")
+                        unique_call_id()
                     } else {
                         b.id
                     },
@@ -455,42 +464,28 @@ impl LlamaClient {
             return Ok(AgentTurn::ToolCalls(embedded));
         }
 
+        if truncated {
+            on_token(TRUNCATED_NOTICE);
+        }
         Ok(AgentTurn::Text(full_text))
     }
 
-    /// Non-streaming completion without printing; returns the full response.
-    /// Used by `edit` to post-process model output.
+    /// Completion without printing; returns the full response, or an error if
+    /// it is empty or was cut off by the token limit.
+    /// Used by `edit` and `/compact`, where a partial answer would lose data.
     pub async fn chat_collect(
         &self,
         messages: &[Message],
         sampling: SamplingParams,
     ) -> Result<String> {
-        let request = ChatRequest {
-            model: "local",
-            messages,
-            stream: false,
-            temperature: sampling.temperature,
-            top_p: sampling.top_p,
-            min_p: sampling.min_p,
-            repeat_penalty: sampling.repeat_penalty,
-            n_keep: sampling.n_keep,
-            tools: None,
-            tool_choice: None,
-        };
-        let body: ChatResponse = self
-            .http
-            .post(format!("{}/v1/chat/completions", self.base_url))
-            .json(&request)
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
-        body.choices
-            .into_iter()
-            .next()
-            .and_then(|c| c.message.content)
-            .ok_or_else(|| anyhow!("empty response from server"))
+        // Streamed so that READ_TIMEOUT applies per token, not to the whole answer.
+        let (text, truncated) = self.stream_text(messages, sampling, |_| {}).await?;
+        anyhow::ensure!(
+            !truncated,
+            "response was cut off by the token limit — increase the context size (--ctx)"
+        );
+        anyhow::ensure!(!text.is_empty(), "empty response from server");
+        Ok(text)
     }
 
     /// Streaming chat; prints tokens to stdout as they arrive.
@@ -514,6 +509,24 @@ impl LlamaClient {
         sampling: SamplingParams,
         mut on_token: F,
     ) -> Result<String>
+    where
+        F: FnMut(&str),
+    {
+        let (text, truncated) = self.stream_text(messages, sampling, &mut on_token).await?;
+        if truncated {
+            on_token(TRUNCATED_NOTICE);
+        }
+        Ok(text)
+    }
+
+    /// Stream a plain completion.  Returns the text and whether it was cut off
+    /// by the token limit.
+    async fn stream_text<F>(
+        &self,
+        messages: &[Message],
+        sampling: SamplingParams,
+        mut on_token: F,
+    ) -> Result<(String, bool)>
     where
         F: FnMut(&str),
     {
@@ -543,6 +556,7 @@ impl LlamaClient {
         let mut line_buf = String::new();
         let mut full_text = String::new();
 
+        let mut truncated = false;
         let mut done = false;
         while !done {
             let Some(chunk) = byte_stream.next().await else {
@@ -576,14 +590,18 @@ impl LlamaClient {
                 let Ok(sc) = serde_json::from_str::<StreamChunk>(data) else {
                     continue;
                 };
-                if let Some(token) = sc.choices.first().and_then(|c| c.delta.content.as_deref()) {
+                let Some(choice) = sc.choices.first() else {
+                    continue;
+                };
+                truncated |= choice.finish_reason.as_deref() == Some("length");
+                if let Some(token) = choice.delta.content.as_deref() {
                     on_token(token);
                     full_text.push_str(token);
                 }
             }
         }
 
-        Ok(full_text)
+        Ok((full_text, truncated))
     }
 }
 
@@ -630,6 +648,7 @@ impl LlamaClient {
         let resp = self
             .http
             .get(format!("{}/props", self.base_url))
+            .timeout(STATUS_TIMEOUT)
             .send()
             .await?
             .error_for_status()?
@@ -643,6 +662,7 @@ impl LlamaClient {
         let resp = self
             .http
             .get(format!("{}/slots", self.base_url))
+            .timeout(STATUS_TIMEOUT)
             .send()
             .await?
             .error_for_status()?
@@ -656,6 +676,85 @@ fn print_flush(s: &str) {
     use std::io::Write;
     print!("{s}");
     std::io::stdout().flush().ok();
+}
+
+/// A scripted llama-server for tests.
+#[cfg(test)]
+pub(crate) mod mock {
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    pub(crate) struct MockServer {
+        pub(crate) url: String,
+        /// JSON bodies of the requests received so far.
+        pub(crate) requests: Arc<Mutex<Vec<serde_json::Value>>>,
+    }
+
+    /// Answer successive requests with the given SSE bodies, then stop.
+    pub(crate) async fn serve(replies: Vec<String>) -> MockServer {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let log = requests.clone();
+        tokio::spawn(async move {
+            for reply in replies {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                let body = loop {
+                    let mut chunk = [0u8; 8192];
+                    let n = sock.read(&mut chunk).await.unwrap();
+                    assert!(n > 0, "client closed the connection early");
+                    buf.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&buf);
+                    if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                        let len: usize = head
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse().unwrap())
+                            })
+                            .unwrap_or(0);
+                        if body.len() >= len {
+                            break body.to_string();
+                        }
+                    }
+                };
+                log.lock()
+                    .unwrap()
+                    .push(serde_json::from_str(&body).unwrap());
+                let head =
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close";
+                let msg = format!("{head}\r\nContent-Length: {}\r\n\r\n{reply}", reply.len());
+                sock.write_all(msg.as_bytes()).await.unwrap();
+            }
+        });
+        MockServer { url, requests }
+    }
+
+    fn sse(delta: serde_json::Value, finish: &str) -> String {
+        let chunk = serde_json::json!({"choices": [{"delta": delta, "finish_reason": null}]});
+        let end = serde_json::json!({"choices": [{"delta": {}, "finish_reason": finish}]});
+        format!("data: {chunk}\n\ndata: {end}\n\ndata: [DONE]\n\n")
+    }
+
+    pub(crate) fn text(content: &str, finish: &str) -> String {
+        sse(serde_json::json!({ "content": content }), finish)
+    }
+
+    pub(crate) fn tool_calls(calls: &[(&str, serde_json::Value)]) -> String {
+        let calls: Vec<_> = calls
+            .iter()
+            .enumerate()
+            .map(|(i, (name, args))| {
+                serde_json::json!({
+                    "index": i,
+                    "function": { "name": name, "arguments": args.to_string() }
+                })
+            })
+            .collect();
+        sse(serde_json::json!({ "tool_calls": calls }), "tool_calls")
+    }
 }
 
 #[cfg(test)]
@@ -771,5 +870,64 @@ mod tests {
         let slot: SlotInfo = serde_json::from_str(json).unwrap();
         assert_eq!(slot.n_ctx, 4096);
         assert_eq!(slot.n_past, 100);
+    }
+
+    // ── Streaming ─────────────────────────────────────────────────────────────
+
+    const SAMPLING: SamplingParams = SamplingParams {
+        temperature: 0.0,
+        top_p: None,
+        min_p: None,
+        repeat_penalty: None,
+        n_keep: None,
+    };
+
+    async fn collect(reply: String) -> Result<String> {
+        let server = mock::serve(vec![reply]).await;
+        LlamaClient::new(server.url)
+            .chat_collect(&[Message::user("hi")], SAMPLING)
+            .await
+    }
+
+    #[tokio::test]
+    async fn chat_collect_returns_complete_text() {
+        assert_eq!(collect(mock::text("héllo", "stop")).await.unwrap(), "héllo");
+    }
+
+    #[tokio::test]
+    async fn chat_collect_rejects_truncated_and_empty_output() {
+        let err = collect(mock::text("half", "length")).await.unwrap_err();
+        assert!(err.to_string().contains("token limit"), "{err}");
+        let err = collect(mock::text("", "stop")).await.unwrap_err();
+        assert!(err.to_string().contains("empty response"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn agent_stream_flags_truncation_without_storing_the_notice() {
+        let server = mock::serve(vec![mock::text("half", "length")]).await;
+        let mut shown = String::new();
+        let turn = LlamaClient::new(server.url)
+            .chat_agent_stream(&[Message::user("hi")], SAMPLING, &[], |t| shown.push_str(t))
+            .await
+            .unwrap();
+        assert!(matches!(turn, AgentTurn::Text(t) if t == "half"));
+        assert!(shown.contains("truncated"), "{shown}");
+    }
+
+    #[tokio::test]
+    async fn agent_stream_assembles_tool_calls_with_unique_ids() {
+        let args = serde_json::json!({ "path": "a" });
+        let reply = mock::tool_calls(&[("read_file", args.clone()), ("read_file", args)]);
+        let server = mock::serve(vec![reply]).await;
+        let turn = LlamaClient::new(server.url)
+            .chat_agent_stream(&[Message::user("hi")], SAMPLING, &[], |_| {})
+            .await
+            .unwrap();
+        let AgentTurn::ToolCalls(calls) = turn else {
+            panic!("expected tool calls")
+        };
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].function.arguments, r#"{"path":"a"}"#);
+        assert_ne!(calls[0].id, calls[1].id);
     }
 }

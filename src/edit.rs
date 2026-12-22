@@ -105,7 +105,8 @@ pub async fn run(args: &EditArgs, cfg: &ShioConfig) -> Result<()> {
 
     eprintln!(" done.");
 
-    let updated = strip_fences(&raw);
+    let updated = clean_output(&raw, &original);
+    let updated = updated.as_str();
 
     // Show diff
     let diff_lines = build_diff(&original, updated);
@@ -138,12 +139,32 @@ pub async fn run(args: &EditArgs, cfg: &ShioConfig) -> Result<()> {
     Ok(())
 }
 
+/// Turn the raw model answer into file content: remove a wrapping markdown
+/// fence and give the file the same trailing newlines it had before, while
+/// leaving the indentation of the first line alone.
+fn clean_output(raw: &str, original: &str) -> String {
+    // A file that itself starts with a fence (Markdown) keeps it.
+    let body = if original.trim_start().starts_with("```") {
+        raw
+    } else {
+        strip_fences(raw)
+    };
+    let body = body.trim_start_matches(['\r', '\n']).trim_end();
+    let tail = if original.trim().is_empty() {
+        "\n"
+    } else {
+        let content = original.trim_end_matches(['\r', '\n']);
+        &original[content.len()..]
+    };
+    format!("{body}{tail}")
+}
+
 /// Strip a single outer markdown fence if the model wrapped its output in one.
-fn strip_fences(s: &str) -> &str {
-    let s = s.trim();
+fn strip_fences(raw: &str) -> &str {
+    let s = raw.trim();
     // Match opening fence: ``` optionally followed by a language tag and newline
     if !s.starts_with("```") {
-        return s;
+        return raw;
     }
     let after_open = &s["```".len()..];
     let body_start = match after_open.find('\n') {
@@ -243,6 +264,22 @@ mod tests {
     fn strip_fences_empty_body_between_fences() {
         let input = "```\n```";
         assert_eq!(strip_fences(input), "");
+    }
+
+    #[test]
+    fn clean_output_preserves_indentation_and_trailing_newline() {
+        assert_eq!(clean_output("    a\nb", "    x\n"), "    a\nb\n");
+        assert_eq!(clean_output("\n    a\n\n", "    x"), "    a");
+        assert_eq!(clean_output("```rs\n  a\n```", "  x\n"), "  a\n");
+        assert_eq!(clean_output("a\r\nb", "x\r\n"), "a\r\nb\r\n");
+        assert_eq!(clean_output("new", ""), "new\n");
+    }
+
+    #[test]
+    fn clean_output_unchanged_file_round_trips() {
+        for original in ["  a\nb\n", "a", "a\n\n", "```sh\nls\n```\n"] {
+            assert_eq!(clean_output(original, original), original);
+        }
     }
 
     // ── build_diff ───────────────────────────────────────────────────────────
