@@ -46,7 +46,8 @@ macro_rules! info {
     };
 }
 
-pub async fn run(args: &DoctorArgs, cfg: &ShioConfig) {
+/// Run all checks; returns `true` if every one passed.
+pub async fn run(args: &DoctorArgs, cfg: &ShioConfig) -> bool {
     // Resolve CLI > config > hardcoded default
     let server_bin = args
         .server_bin
@@ -89,6 +90,7 @@ pub async fn run(args: &DoctorArgs, cfg: &ShioConfig) {
     } else {
         println!("{}{}⚠️   {failures} check(s) failed.{}", RED, BOLD, RESET);
     }
+    failures == 0
 }
 
 fn check_binary(path: &Path, failures: &mut usize) {
@@ -151,12 +153,7 @@ fn check_gpu() {
 }
 
 async fn check_server(url: &str, failures: &mut usize) {
-    let healthy = reqwest::get(format!("{url}/health"))
-        .await
-        .map(|r| r.status().is_success())
-        .unwrap_or(false);
-
-    if healthy {
+    if crate::server::health_check(url).await {
         ok!("Server health: {url}");
     } else {
         fail!("Server health: {url} (not reachable — run `shio serve` first)");
@@ -208,6 +205,17 @@ fn fmt_bytes(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn run_reports_failure() {
+        let args = DoctorArgs {
+            model: None,
+            server_bin: Some(PathBuf::from("/nonexistent/llama-server")),
+            host: None,
+            port: Some(1),
+        };
+        assert!(!run(&args, &ShioConfig::default()).await);
+    }
 
     // ── check_binary ─────────────────────────────────────────────────────────
 

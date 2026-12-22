@@ -133,18 +133,16 @@ impl ShioConfig {
         toml::from_str(&text).with_context(|| format!("Failed to parse {}", path.display()))
     }
 
-    /// Load the given path if it exists; silently return defaults otherwise.
-    pub fn load_or_default(path: &Path) -> Self {
+    /// Load the given path if it exists; return defaults if it does not.
+    ///
+    /// A file that exists but cannot be parsed is an error: falling back to
+    /// defaults would silently discard the user's safety settings
+    /// (`shell_denylist`, `confirm_writes`, …).
+    pub fn load_or_default(path: &Path) -> Result<Self> {
         if path.exists() {
-            match Self::load(path) {
-                Ok(cfg) => cfg,
-                Err(e) => {
-                    eprintln!("⚠️  Config warning: {e}");
-                    Self::default()
-                }
-            }
+            Self::load(path)
         } else {
-            Self::default()
+            Ok(Self::default())
         }
     }
 }
@@ -288,7 +286,7 @@ mod tests {
 
     #[test]
     fn load_missing_file_returns_default() {
-        let cfg = ShioConfig::load_or_default(Path::new("/nonexistent/shio.toml"));
+        let cfg = ShioConfig::load_or_default(Path::new("/nonexistent/shio.toml")).unwrap();
         assert!(cfg.server.host.is_none());
         assert!(cfg.chat.model.is_none());
     }
@@ -297,7 +295,7 @@ mod tests {
     fn load_valid_file_round_trip() {
         let path = std::env::temp_dir().join("shio_test_valid.toml");
         std::fs::write(&path, "[server]\nport = 9999\n").unwrap();
-        let cfg = ShioConfig::load_or_default(&path);
+        let cfg = ShioConfig::load_or_default(&path).unwrap();
         assert_eq!(cfg.server.port, Some(9999));
         let _ = std::fs::remove_file(&path);
     }
@@ -307,7 +305,7 @@ mod tests {
         let dir = std::env::temp_dir();
         let path = dir.join("shio_test_invalid.toml");
         std::fs::write(&path, "[[not valid toml").unwrap();
-        assert!(ShioConfig::load(&path).is_err());
+        assert!(ShioConfig::load_or_default(&path).is_err());
         let _ = std::fs::remove_file(&path);
     }
 

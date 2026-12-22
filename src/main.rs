@@ -14,6 +14,7 @@ mod ruby;
 mod server;
 mod session;
 mod tools;
+mod trust;
 mod tui;
 
 use anyhow::Result;
@@ -136,6 +137,19 @@ impl ServerArgs {
         }
     }
 
+    /// Launch `llama-server`, or reuse one already listening on the address.
+    ///
+    /// Unless `--server-bin` was given explicitly, the binary comes from the
+    /// current directory or its `shio.toml`, so the directory must be trusted
+    /// before anything is executed.
+    async fn launch(&self, model: PathBuf, cfg: &ShioConfig) -> Result<ServerProcess> {
+        let config = self.to_config(model, &cfg.server);
+        if self.server_bin.is_none() && !server::health_check(&config.server_url()).await {
+            trust::require_for_server(&config.server_bin)?;
+        }
+        ServerProcess::spawn(&config).await
+    }
+
     /// Spawn a new `llama-server` or connect to an already-running one.
     ///
     /// When `no_spawn` is true the server is assumed to already be running and a
@@ -160,8 +174,7 @@ impl ServerArgs {
             let model = model.or_else(|| cfg.chat.model.clone()).ok_or_else(|| {
                 anyhow::anyhow!("--model <PATH> is required (or set chat.model in shio.toml)")
             })?;
-            let config = self.to_config(model, &cfg.server);
-            ServerProcess::spawn(&config).await
+            self.launch(model, cfg).await
         }
     }
 }
@@ -205,6 +218,9 @@ fn build_tool_executor(
 async fn run_chat(args: ChatArgs, cfg: &ShioConfig) -> Result<()> {
     let sampling = build_sampling_params(&args, cfg);
     let system_prompt = resolve_system_prompt(cfg);
+    // Ask before spawning: the server binary itself may come from this directory.
+    let tools_requested = !args.no_tools && cfg.tools.enabled.unwrap_or(true);
+    let trusted = tools_requested && trust::prompt()?;
     let server = args
         .server
         .spawn_or_connect(args.no_spawn, args.model, cfg)
@@ -216,17 +232,10 @@ async fn run_chat(args: ChatArgs, cfg: &ShioConfig) -> Result<()> {
     println!();
     let ctx_size = args.server.ctx.or(cfg.server.ctx).unwrap_or(DEFAULT_CTX);
     let max_tool_result_chars = max_tool_result_chars_for_ctx(ctx_size);
-    let tools_requested = !args.no_tools && cfg.tools.enabled.unwrap_or(true);
-    let executor = if tools_requested {
-        if prompt_trust()? {
-            build_tool_executor(cfg, max_tool_result_chars, true)?
-        } else {
-            eprintln!("  Tools disabled for this session.\n");
-            None
-        }
-    } else {
-        None
-    };
+    if tools_requested && !trusted {
+        eprintln!("  Tools disabled for this session.\n");
+    }
+    let executor = build_tool_executor(cfg, max_tool_result_chars, trusted)?;
     let client = LlamaClient::new(server.url.clone());
     let show_thinking = cfg.chat.show_thinking.unwrap_or(true);
     let mut session = ChatSession::new(
@@ -323,7 +332,7 @@ struct ChatArgs {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-    let cfg = ShioConfig::load_or_default(&cli.config);
+    let cfg = ShioConfig::load_or_default(&cli.config)?;
 
     match cli.command {
         Commands::Serve(args) => {
@@ -333,8 +342,7 @@ async fn main() -> Result<()> {
                 .ok_or_else(|| {
                     anyhow::anyhow!("--model <PATH> is required (or set chat.model in shio.toml)")
                 })?;
-            let config = args.server.to_config(model, &cfg.server);
-            let _server = ServerProcess::spawn(&config).await?;
+            let _server = args.server.launch(model, &cfg).await?;
             eprintln!("Server running. Press Ctrl+C to stop.");
             tokio::signal::ctrl_c().await?;
             eprintln!("\nShutting down...");
@@ -353,7 +361,9 @@ async fn main() -> Result<()> {
         }
 
         Commands::Doctor(args) => {
-            doctor::run(&args, &cfg).await;
+            if !doctor::run(&args, &cfg).await {
+                std::process::exit(1);
+            }
         }
 
         Commands::Pull(args) => {
@@ -399,49 +409,6 @@ pub(crate) fn resolve_system_prompt(cfg: &ShioConfig) -> String {
             .to_string()
     };
     agents::augment_system_prompt(&base, &cwd)
-}
-
-// ── Directory trust prompt ────────────────────────────────────────────────────
-
-/// Ask the user whether to trust the current working directory before enabling
-/// tool use. Returns `true` if the user typed `y`/`Y`, false otherwise.
-fn prompt_trust() -> Result<bool> {
-    use std::io::Write;
-
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let path = cwd.display().to_string();
-
-    // Inner box width: must fit all static text lines (longest is 56 chars)
-    // plus 4 chars of side padding (2 each side), so minimum is 60.
-    // Also expand if the path is longer.
-    let inner = 60usize.max(path.len() + 4);
-    let bar = "─".repeat(inner);
-    let w = inner - 4; // text column width (2 spaces each side)
-
-    eprintln!();
-    eprintln!("  ╭{bar}╮");
-    eprintln!("  │  {:<w$}  │", "Do you trust the files in this folder?");
-    eprintln!("  │  {:<w$}  │", "");
-    eprintln!("  │  \x1b[1m{:<w$}\x1b[0m  │", path);
-    eprintln!("  │  {:<w$}  │", "");
-    eprintln!(
-        "  │  {:<w$}  │",
-        "ShioRamen may read/write files and run shell"
-    );
-    eprintln!(
-        "  │  {:<w$}  │",
-        "commands here. Only proceed if you trust this directory."
-    );
-    eprintln!("  ╰{bar}╯");
-    eprintln!();
-    eprint!("  Trust this directory? [y/N] ");
-    std::io::stderr().flush()?;
-
-    let mut answer = String::new();
-    std::io::stdin().read_line(&mut answer)?;
-    let trusted = answer.trim().eq_ignore_ascii_case("y");
-    eprintln!();
-    Ok(trusted)
 }
 
 #[cfg(test)]

@@ -7,6 +7,9 @@ use tokio::time::sleep;
 
 use crate::config::Config;
 
+/// A port held by something that accepts but never answers must not hang us.
+const HEALTH_TIMEOUT: Duration = Duration::from_secs(3);
+
 /// Build the `Command` for llama-server from the given config.
 /// Extracted so it can be tested without actually spawning a process.
 fn build_command(config: &Config, model_str: &str) -> Result<Command> {
@@ -129,11 +132,13 @@ impl Drop for ServerProcess {
     }
 }
 
-async fn health_check(url: &str) -> bool {
+/// Whether a llama-server answers at `url`.
+pub(crate) async fn health_check(url: &str) -> bool {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     let client = CLIENT.get_or_init(reqwest::Client::new);
     client
         .get(format!("{url}/health"))
+        .timeout(HEALTH_TIMEOUT)
         .send()
         .await
         .map(|r| r.status().is_success())
@@ -172,6 +177,15 @@ mod tests {
         let s = ServerProcess::external("http://127.0.0.1:8080".to_string());
         assert_eq!(s.url, "http://127.0.0.1:8080");
         drop(s); // Drop must not attempt to kill any process
+    }
+
+    #[tokio::test]
+    async fn health_check_gives_up_on_silent_server() {
+        // Accepts connections (via the backlog) but never replies.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let check = tokio::time::timeout(HEALTH_TIMEOUT * 2, health_check(&url));
+        assert!(!check.await.expect("health check hung"));
     }
 
     // ── build_command ────────────────────────────────────────────────────────
