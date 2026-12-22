@@ -57,10 +57,12 @@ fn resolve_source(source: &str) -> Result<(String, String)> {
         } else {
             source.to_string()
         };
-        let filename = url
+        // The query and fragment (`?download=true`) are not part of the name.
+        let path = url.split(['?', '#']).next().unwrap_or(&url);
+        let filename = path
             .split('/')
             .next_back()
-            .filter(|s| !s.is_empty())
+            .filter(|s| !matches!(*s, "" | "." | ".."))
             .ok_or_else(|| anyhow::anyhow!("Cannot determine filename from URL: {url}"))?
             .to_string();
         Ok((url, filename))
@@ -234,6 +236,16 @@ mod tests {
         let (url, name) = resolve_source(src).unwrap();
         assert_eq!(url, src);
         assert_eq!(name, "model.gguf");
+    }
+
+    #[test]
+    fn url_query_and_fragment_are_not_part_of_the_filename() {
+        let (url, name) =
+            resolve_source("https://example.com/m/model.gguf?download=true&x=a/b#frag").unwrap();
+        assert_eq!(name, "model.gguf");
+        assert!(url.contains("?download=true"), "{url}");
+        assert!(resolve_source("https://example.com/?x=1").is_err());
+        assert!(resolve_source("https://example.com/..").is_err());
     }
 
     #[test]

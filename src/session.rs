@@ -62,9 +62,24 @@ pub fn save(messages: &[Message], path: &Path) -> Result<PathBuf> {
         std::fs::create_dir_all(parent)?;
     }
     let json = serde_json::to_string_pretty(messages).context("Failed to serialise session")?;
-    std::fs::write(path, &json)
+    write_private(path, json.as_bytes())
         .with_context(|| format!("Cannot write session: {}", path.display()))?;
     Ok(path.to_path_buf())
+}
+
+/// Write a file readable only by its owner: conversations contain source code
+/// and command output.
+fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    let mut file = opts.open(path)?;
+    // `mode` only applies to new files; tighten ones from older versions too.
+    #[cfg(unix)]
+    file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    file.write_all(data)
 }
 
 /// Load a message history from a session file.
@@ -136,6 +151,21 @@ mod tests {
         assert_eq!(loaded[2].role, "assistant");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_restricts_permissions_of_new_and_existing_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("old.json");
+        std::fs::write(&old, "[]").unwrap();
+        std::fs::set_permissions(&old, PermissionsExt::from_mode(0o644)).unwrap();
+        for path in [old, dir.path().join("new.json")] {
+            save(&[Message::user("x")], &path).unwrap();
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "{}", path.display());
+        }
     }
 
     #[test]
